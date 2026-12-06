@@ -20,7 +20,7 @@ from indicators import benchmark_navs, body_return, daily_return
 from rules import (make_fixed_hold_rule, make_hold_n_days, make_regime_rule,
                    make_slot_rule, prev_gain_discard, slot_capacity, target_keys)
 
-st.set_page_config(page_title="股票推荐回测", layout="wide",
+st.set_page_config(page_title="股票交易系统", layout="wide",
                    initial_sidebar_state="expanded")
 
 # ====================== 配色(红涨绿跌,中国股市惯例) ======================
@@ -809,7 +809,7 @@ def _style_ret_sheet(ws, start_col: int, freeze: str, bold_last_row: bool):
 _ensure_dirs()
 fetcher.init_db()
 
-st.title("📊 股票推荐回测")
+st.title("📊 股票交易系统")
 
 # ---------- 侧边栏 ----------
 def _next_plan_date(recs: pd.DataFrame) -> tuple[str | None, str | None]:
