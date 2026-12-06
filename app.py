@@ -894,10 +894,16 @@ def _trade_plan(plan_date: str, last_closed: str, recs: pd.DataFrame,
     buy_codes = {p: lookup[p][1] for p in buy_pos}
     merged_codes = {cur[p]["ts_code"] for p in sell_pos} \
         & set(c for c in buy_codes.values() if c)
+    merged = []   # 合并明细,计划表展示"合并(保留旧仓)"行
     for c in merged_codes:
         olds = sorted((p for p in sell_pos if cur[p]["ts_code"] == c),
                       key=lambda p: (cur[p]["entry_date"] or "", p))
         keep = olds[0]
+        suppressed = sorted({lookup[p][3] for p in buy_pos if buy_codes[p] == c})
+        merged.append({"name": cur[keep]["name"], "code": c,
+                       "keep_pos": keep, "keep_rec": cur[keep]["rec_date"],
+                       "entry_date": cur[keep]["entry_date"],
+                       "new_recs": suppressed})
         sell_pos.discard(keep)
         hold_pos.add(keep)
         buy_pos = {p for p in buy_pos if buy_codes[p] != c}
@@ -916,7 +922,7 @@ def _trade_plan(plan_date: str, last_closed: str, recs: pd.DataFrame,
     return {"pos": pos_plan, "inherited": inherited, "offense": offense,
             "target": target, "cur_date": cur_date, "lookup": lookup,
             "cur": cur, "sell": sell_pos, "buy": buy_pos, "hold": hold_pos,
-            "notes": notes}
+            "merged": merged, "notes": notes}
 
 
 def _trade_plan_fixed(plan_date: str, last_closed: str, recs: pd.DataFrame,
@@ -1742,21 +1748,31 @@ else:
                     rows.append({"操作": "卖出(被替换)", "名称": src["name"],
                                  "代码": src["ts_code"],
                                  "推荐日期": src["rec_date"],
-                                 "买入日期": src["entry_date"]})
+                                 "买入日期": src["entry_date"], "说明": "跌出最近窗口"})
                 for p in plan["buy"]:
                     r = plan["lookup"][p]
                     rows.append({"操作": "买入(新增)", "名称": r[2], "代码": r[1],
-                                 "推荐日期": r[3], "买入日期": plan_date + "(计划)"})
+                                 "推荐日期": r[3], "买入日期": plan_date + "(计划)",
+                                 "说明": "计划日开盘买入"})
+                for m in plan["merged"]:
+                    rows.append({"操作": "合并(保留旧仓)", "名称": m["name"],
+                                 "代码": m["code"], "推荐日期": m["keep_rec"],
+                                 "买入日期": m["entry_date"],
+                                 "说明": f"同股新推荐({'、'.join(m['new_recs'])})"
+                                        "不新开仓,保留旧仓省手续费"})
                 for p in plan["hold"]:
+                    if p in {m["keep_pos"] for m in plan["merged"]}:
+                        continue   # 合并保留的旧仓已由"合并(保留旧仓)"行呈现,不再重复列持有
                     src = plan["cur"][p]
                     rows.append({"操作": "持有", "名称": src["name"],
                                  "代码": src["ts_code"], "推荐日期": src["rec_date"],
-                                 "买入日期": src["entry_date"]})
+                                 "买入日期": src["entry_date"], "说明": ""})
                 plan_df = pd.DataFrame(rows)
                 if plan_df.empty:
                     st.info(f"{plan_date} 无持仓计划(空仓)")
                 else:
-                    order = {"卖出(被替换)": 0, "买入(新增)": 1, "持有": 2}
+                    order = {"卖出(被替换)": 0, "买入(新增)": 1,
+                             "合并(保留旧仓)": 2, "持有": 3}
                     plan_df = plan_df.sort_values(
                         "操作", key=lambda s: s.map(order)).reset_index(drop=True)
                     st.dataframe(plan_df, width="stretch", hide_index=True)
