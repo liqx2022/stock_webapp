@@ -1363,7 +1363,9 @@ else:
                                    _p=lambda d: pd.to_datetime(d["date"]).dt.strftime(fmt))
                 if _b is not None:
                     _d = _d.assign(_b=_b)
-                agg = {"收益率": ("_net", lambda s: (1 + s).prod() - 1)}
+                agg = {"收益率": ("_net", lambda s: (1 + s).prod() - 1),
+                       "起始日期": ("date", "min"),
+                       "结束日期": ("date", "max")}
                 if _b is not None:
                     agg["基准"] = ("_b", lambda s: (1 + s).prod() - 1)
                 out = _d.groupby("_p", sort=True).agg(**agg)
@@ -1376,7 +1378,8 @@ else:
                 st.caption(f"攻防贡献视图:{'防守' if regime_view == '只看进攻' else '进攻'}"
                            "日收益率按 0 计(持仓与交易明细不变,净值/回撤按过滤后重算);"
                            "单押对照已隐藏")
-            sub_day, sub_month, sub_year = st.tabs(["日收益", "月收益", "年收益"])
+            sub_day, sub_week, sub_month, sub_year = st.tabs(
+                ["日收益", "周收益", "月收益", "年收益"])
             with sub_day:
                 _has_bench_card = (bench_sel == "单押" and dan_nav is not None) \
                     or (bench_sel is not None and bench_sel in bench)
@@ -1419,6 +1422,17 @@ else:
                                 width="stretch")
                 legend_sync()   # 图例显隐记忆(隐形组件,不渲染内容)
                 st.plotly_chart(fig_drawdown(p_show, sel_dt_v), width="stretch")
+            with sub_week:
+                st.caption(f"每周一个收益率:区间内该周各交易日费后收益(account_return−fee)复利;"
+                           f"起止日期为该周在区间内的首个/末个交易日;"
+                           f"超额 = 组合周收益 − {bench_sel or '基准'}周收益;随上方日期联动")
+                _pfw = _period_frame("%G-W%V", "周")
+                _pct = [c for c in ("收益率", "基准", "超额") if c in _pfw.columns]
+                _show = ["周", "起始日期", "结束日期"] + _pct
+                st.dataframe(_pfw[_show].style
+                             .format(formatter={c: "{:.2%}" for c in _pct}, na_rep="")
+                             .map(_pct_cell, subset=_pct),
+                             hide_index=True, width="content")
             with sub_month:
                 st.caption(f"每月一个收益率:区间内该月各交易日费后收益(account_return−fee)复利;"
                            f"右下角为组合相对 {bench_sel or '基准'} 同期收益的超额;随上方日期联动")
