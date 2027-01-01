@@ -2,7 +2,7 @@ r"""股票推荐回测 Web 应用(Streamlit 唯一入口)。
 
 运行: .venv\Scripts\python.exe -m streamlit run app.py
 """
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import importlib
 import json
 from pathlib import Path
@@ -14,6 +14,7 @@ import plotly.graph_objects as go
 import config
 import data_fetcher as fetcher
 import backtest
+import dividend_strategy as dv
 from config import (TS_TOKEN, DB_PATH, INPUT_DIR, OUTPUT_DIR, EXCEL_COLUMNS,
                     REGIME_FILE_NAME, DEFAULT_INPUT_FILE, BENCHMARKS, BENCHMARK_COMBO)
 from indicators import benchmark_navs, body_return, daily_return
@@ -195,23 +196,99 @@ def _bars_by_date(db_key: str, version: int) -> dict:
 
 @st.cache_data(show_spinner=False)
 def _ensure_benchmarks(db_key: str, bench_ver: int, start: str, codes: tuple) -> dict:
-    """基准数据缺口自动补拉(按 bench_version/区间起点缓存,缺什么补什么)。"""
-    return fetcher.ensure_benchmarks(list(codes), start)
+    """基准数据缺口自动补拉(按 bench_version/区间起点缓存,缺什么补什么)。
+    db_key 即目标库路径(主 tab=market.db,红利策略 tab=dividend.db)。"""
+    return fetcher.ensure_benchmarks(list(codes), start, db_path=db_key)
 
 
 @st.cache_data(show_spinner=False)
 def _load_benchmarks(db_key: str, bench_ver: int, codes: tuple) -> pd.DataFrame:
-    return fetcher.load_benchmark_data(list(codes))
+    return fetcher.load_benchmark_data(list(codes), db_path=db_key)
+
+
+# ====================== 红利策略(逐期名单回测,独立引擎/独立缓存) ======================
+def _dv_files_stamp() -> tuple:
+    """红利策略输入文件指纹(Excel + HTML 骨架):文件改动/替换后缓存自动失效。"""
+    def _mt(p: Path) -> int:
+        return int(p.stat().st_mtime) if p.exists() else -1
+    return (config.DV_INPUT_FILE, _mt(INPUT_DIR / config.DV_INPUT_FILE),
+            _mt(INPUT_DIR / config.DV_HTML_FILE))
+
+
+@st.cache_data(show_spinner=False)
+def _dv_periods(file_key: tuple) -> tuple:
+    """(升序调仓日列表, {调仓日: [(ts_code, name)]})。"""
+    return dv.load_periods(INPUT_DIR)
+
+
+@st.cache_data(show_spinner=False)
+def _dv_px(db_key: str, version: int) -> pd.DataFrame:
+    """红利策略行情宽表(行=交易日,列=ts_code,值=日收益)。"""
+    return fetcher.load_dv_px(db_key)
+
+
+@st.cache_data(show_spinner=False)
+def _run_dv_backtest(file_key: tuple, db_key: str, version: int, commission: float,
+                     stamp: tuple, engine_ver: str, start: str = "",
+                     end: str = "", top_n: int = 0) -> tuple:
+    """红利策略全量回测(缓存键:输入文件指纹+数据版本+费率+引擎指纹+起止日+top_n)。
+    start/end: 会计期口径('YYYY-MM-DD',生效规则见 dv.effective_periods——所选
+    月份为首个/最后一个收益会计期,月中任意一天同效);空 = 该侧不限。
+    top_n: 每期只取股息率排名前 N 只;0 = 全部名单股(原策略口径)。
+    返回 (portfolio, trades, period_summary, members截断后, 生效期次列表)。"""
+    period_dates, members, yields = _dv_periods(file_key)
+    eff = dv.effective_periods(period_dates, start or None, end or None)
+    members = dv.apply_top_n(members, yields, top_n or None)
+    px = _dv_px(db_key, version)
+    trade_dates = _load_trade_dates(db_key, version)
+    portfolio, trades, per = dv.run_dv_backtest(period_dates, members, px, trade_dates,
+                                                commission, list(stamp),
+                                                start_date=start or None,
+                                                end_date=end or None)
+    return portfolio, trades, per, members, eff
+
+
+def _dv_overlay_series(dv_pf: pd.DataFrame, start_str: str,
+                       show_dates: list[str]) -> list | None:
+    """红利策略净值对齐到主组合区间:按区间**前一交易日**收盘重定基(=1,与基准线同口径),
+    reindex+前向填充(红利库与主库共用 SSE 日历,正常逐日对齐,填充只是防御)。
+    红利策略终点(回测结束会计期截断)之后不前向填充——置 NaN 断线,避免画出平台线。
+    策略起点晚于区间锚点(用户把起始日选到区间开始之后)时返回 None 不叠加——
+    缺重定基锚点的对比线会让超额卡失真。"""
+    if dv_pf is None or dv_pf.empty:
+        return None
+    s = dv_pf.set_index("date")["nav"]
+    prior = s[s.index < start_str]
+    if not len(prior):
+        return None
+    base = float(prior.iloc[-1])
+    s_dt = pd.Series(s.values, index=pd.to_datetime(s.index))
+    aligned = s_dt.reindex(pd.DatetimeIndex(pd.to_datetime(show_dates))).ffill()
+    aligned[aligned.index > s_dt.index[-1]] = float("nan")   # 截断点后断线
+    return (aligned / base).round(6).tolist()
+
+
+def _nav_series_to_daily(base) -> list | None:
+    """重定基净值序列 → 逐日收益序列(首日=0)。组合净值页与红利策略页共用。"""
+    if not base:
+        return None
+    out, prev = [], 1.0
+    for _v in base:
+        _v = float(_v)
+        out.append(_v / prev - 1 if prev else 0.0)
+        prev = _v
+    return out
 
 
 def _engine_stamp() -> str:
     """引擎源码 mtime 指纹:backtest/rules/indicators/app 代码一改,缓存 key 随之变化,
     避免输入文件没变时页面继续用旧口径的回测结果(如改 bug 后买入日期仍旧值)。
-    app.py 也计入:_build_rule_and_recs 在 app.py 里,规则构造口径变了同样要重算。"""
+    app.py 也计入:_build_rule_and_recs 在 app.py 里,规则构造口径变了同样要重算。
+    dividend_strategy.py 同理(红利策略引擎口径变化要触发重算)。"""
     root = Path(__file__).parent
     return ";".join(f"{name}:{int((root / name).stat().st_mtime)}"
                     for name in ("backtest.py", "rules.py", "indicators.py",
-                                 "app.py"))
+                                 "app.py", "dividend_strategy.py"))
 
 
 # 策略参数作为 _run_backtest 签名的一部分:参数值变化 → 缓存自动失效重算
@@ -492,6 +569,35 @@ def fig_drawdown(portfolio: pd.DataFrame, sel_dt) -> go.Figure:
     return fig
 
 
+def fig_dv_nav(p: pd.DataFrame, bench: dict | None = None,
+               log_y: bool = True) -> go.Figure:
+    """红利策略累计净值(2006 年起点绝对净值)+ 基准对比曲线。
+
+    20 年 80+ 倍净值线性坐标早期会压成直线,默认对数坐标(可关)。
+    bench: {名称: 与 p 等长净值序列}(benchmark_navs 产出,基准早于上市日段为持平线)。
+    """
+    fig = go.Figure(go.Scatter(
+        x=p["_dt"], y=p["nav"], mode="lines", name="红利策略",
+        line=dict(color=NEUTRAL, width=3),
+        hovertemplate="%{x|%Y-%m-%d}<br>红利策略 %{y:.4f}<extra></extra>",
+    ))
+    for i, (name, ys) in enumerate((bench or {}).items()):
+        fig.add_trace(go.Scatter(
+            x=p["_dt"], y=ys, mode="lines", name=name,
+            line=dict(color=BENCH_COLORS[i % len(BENCH_COLORS)], width=1.4),
+            hovertemplate=f"%{{x|%Y-%m-%d}}<br>{name} %{{y:.4f}}<extra></extra>",
+        ))
+    fig.update_layout(**_base_layout(
+        "红利策略累计净值(2006 年起点=1,点击图例显隐)", 320, pct_y=False))
+    if log_y:
+        fig.update_layout(yaxis=dict(type="log"))
+    fig.update_layout(showlegend=True,
+                      legend=dict(orientation="h", yanchor="bottom", y=1.02,
+                                  xanchor="right", x=1, font=dict(size=11)))
+    fig.add_hline(y=1, line=dict(color="#999999", width=1, dash="dot"))
+    return fig
+
+
 # ====================== 表格着色 ======================
 def _pct_cell(v):
     if v is None or pd.isna(v):
@@ -558,6 +664,14 @@ def _clamp_pref_date(raw, first: str, last: str):
         return None
     lo, hi = pd.Timestamp(first).date(), pd.Timestamp(last).date()
     return min(max(d, lo), hi)
+
+
+def _dv_pref_range(pds_raw: list[str]) -> tuple:
+    """红利策略起止控件(会计期口径)的可选范围:
+    (首期会计期月初, 末期会计期月末)——首期调仓日的次月 ~ 末期调仓日的次月。"""
+    lo = (pd.Timestamp(pds_raw[0]).to_period("M") + 1).start_time.date()
+    hi = (pd.Timestamp(pds_raw[-1]).to_period("M") + 1).end_time.date()
+    return lo, hi
 
 
 def _date_nav(prefix: str, dates: list[str], label: str,
@@ -833,6 +947,15 @@ def _next_plan_date(recs: pd.DataFrame) -> tuple[str | None, str | None]:
     last_closed = max(closed) if closed else None
     after = [d for d in tds_all if last_closed and d > last_closed]
     return last_closed, (after[0] if after else None)
+
+
+def _regime_pos_of(regime: list, date: str) -> float | None:
+    """仓位表在 date 的仓位(区间重叠时行序靠后者覆盖,与 rules.regime_position 同口径)。"""
+    hit = None
+    for s, e, p in regime:
+        if s <= date <= e:
+            hit = p
+    return hit
 
 
 def _trade_plan(plan_date: str, last_closed: str, recs: pd.DataFrame,
@@ -1216,9 +1339,45 @@ else:
     if portfolio.empty:
         st.info("数据库中还没有行情数据。点击侧边栏「初始化/更新行情数据」按钮。")
 
-    # tab 顺序(从左到右):组合净值(默认选中)、每日持仓、交易计划、回测明细、导出
-    tab_nav, tab_hold, tab_plan, tab_detail, tab_export = st.tabs(
-        ["组合净值", "每日持仓", "交易计划", "回测明细", "导出"])
+    # ---------- 红利策略回测(独立引擎/独立数据;失败不影响主流程) ----------
+    # 在 tabs 之前算好:「组合净值」tab 的红利策略对比线与「红利策略」tab 共用同一份结果
+    # 回测起止日期(会计期口径):页面 date_input 的值(改选触发的重跑开始时
+    # session_state 已是新值)优先,否则读持久化偏好;起始兜底首期会计期,
+    # 结束兜底末期会计期(=不截断);一律夹回 [首期会计期月初, 末期会计期月末] 防越界
+    # top_n(每期取前 N 名):同样 session_state 优先 → ui_prefs → config.DV_TOP_N 默认
+    dv_res, dv_err = None, None
+    if (INPUT_DIR / config.DV_INPUT_FILE).exists():
+        try:
+            _pds_raw, _, _ = _dv_periods(_dv_files_stamp())
+            _dv_lo, _dv_hi = _dv_pref_range(_pds_raw)
+            _v = st.session_state.get("dv_start")
+            _raw = (_v.isoformat() if isinstance(_v, date) else None) \
+                or _load_ui_prefs().get("dv_start")
+            _sd = _clamp_pref_date(_raw, _dv_lo, _dv_hi) or _dv_lo
+            _ve = st.session_state.get("dv_end")
+            _raw_e = (_ve.isoformat() if isinstance(_ve, date) else None) \
+                or _load_ui_prefs().get("dv_end")
+            _ed = _clamp_pref_date(_raw_e, _dv_lo, _dv_hi) or _dv_hi
+            _tn = st.session_state.get("dv_top_n")
+            if _tn is None:
+                _tn = int(_load_ui_prefs().get("dv_top_n", config.DV_TOP_N) or 0)
+            dv_res = _run_dv_backtest(
+                _dv_files_stamp(), str(config.DV_DB_PATH),
+                fetcher.get_data_version(config.DV_DB_PATH),
+                config.DV_COMMISSION, tuple(config.DV_STAMP_TAX),
+                engine_ver=_engine_stamp(), start=_sd.isoformat(),
+                end=_ed.isoformat(),
+                top_n=int(_tn))
+        except Exception as e:
+            dv_err = f"红利策略回测失败:{str(e)[:200]}"
+    else:
+        dv_err = f"input/ 下未找到 {config.DV_INPUT_FILE}"
+    if dv_res is not None and dv_res[0].empty:
+        dv_res = None   # 行情库为空:tab 内提示点更新按钮
+
+    # tab 顺序(从左到右):组合净值(默认选中)、每日持仓、交易计划、回测明细、红利策略、导出
+    tab_nav, tab_hold, tab_plan, tab_detail, tab_dv, tab_export = st.tabs(
+        ["组合净值", "每日持仓", "交易计划", "回测明细", "红利策略", "导出"])
 
     dates = portfolio["date"].tolist() if not portfolio.empty else []
     portfolio["_dt"] = pd.to_datetime(portfolio["date"])
@@ -1325,6 +1484,17 @@ else:
             except Exception as e:
                 st.warning(f"基准数据加载失败(不影响回测):{str(e)[:150]}")
 
+            # 红利策略对比线:与基准同口径(区间前一交易日收盘重定基=1)叠加进净值图,
+            # 也自动进 对比基准 下拉(月/年收益表随之可选红利策略作基准列)
+            if dv_res is not None:
+                try:
+                    _ov = _dv_overlay_series(dv_res[0], start_str,
+                                             p_show["date"].tolist())
+                    if _ov:
+                        bench["红利策略"] = _ov
+                except Exception as e:
+                    st.warning(f"红利策略对比线计算失败(不影响回测):{str(e)[:150]}")
+
             # 对比基准选择器:日/月/年三个视图共用(默认双创)
             _bench_opts = (["双创"] + [k for k in bench if k != "双创"]
                            + (["单押"] if dan_nav is not None else []))
@@ -1347,14 +1517,7 @@ else:
                     base = bench.get(sel)
                 else:
                     base = None
-                if not base:
-                    return None
-                out, prev = [], 1.0
-                for _v in base:
-                    _v = float(_v)
-                    out.append(_v / prev - 1 if prev else 0.0)
-                    prev = _v
-                return out
+                return _nav_series_to_daily(base)
 
             def _period_frame(fmt: str, label: str) -> pd.DataFrame:
                 """区间内按 fmt 分组:组合(及选中基准)的费后复利收益与超额。"""
@@ -1425,10 +1588,24 @@ else:
             with sub_week:
                 st.caption(f"每周一个收益率:区间内该周各交易日费后收益(account_return−fee)复利;"
                            f"起止日期为该周在区间内的首个/末个交易日;"
+                           f"建议仓位取自仓位表:周内不变显示该值,有变化显示 起→止,"
+                           f"未覆盖显示 —;"
                            f"超额 = 组合周收益 − {bench_sel or '基准'}周收益;随上方日期联动")
                 _pfw = _period_frame("%G-W%V", "周")
                 _pct = [c for c in ("收益率", "基准", "超额") if c in _pfw.columns]
-                _show = ["周", "起始日期", "结束日期"] + _pct
+                _show = ["周", "起始日期", "结束日期"]
+                if regime_data is not None:
+                    def _pos_fmt(p):
+                        return "—" if p is None else f"{p:.1f} 成"
+                    _pos_col = []
+                    for _, _r in _pfw.iterrows():
+                        _ps = _regime_pos_of(regime_data["regime"], _r["起始日期"])
+                        _pe = _regime_pos_of(regime_data["regime"], _r["结束日期"])
+                        _pos_col.append(_pos_fmt(_ps) if _ps == _pe
+                                        else f"{_pos_fmt(_ps)}→{_pos_fmt(_pe)}")
+                    _pfw["建议仓位"] = _pos_col
+                    _show.append("建议仓位")
+                _show += _pct
                 st.dataframe(_pfw[_show].style
                              .format(formatter={c: "{:.2%}" for c in _pct}, na_rep="")
                              .map(_pct_cell, subset=_pct),
@@ -1528,6 +1705,593 @@ else:
                 with st.expander(f"问题清单({len(issues)})"):
                     for s in issues:
                         st.write(s)
+
+    # ---------- Tab 红利策略(逐期名单回测,独立引擎/独立缓存 cache/dividend.db) ----------
+    with tab_dv:
+        st.caption(
+            "口径:月末调仓日**收盘**成交;连续两期都在名单的留存股不重复买卖,只按等权目标市值"
+            "(总权益÷持股数)加减仓再平衡;退出股收盘卖出;佣金单边万 0.641(免五);"
+            "卖出印花税按历史税率(0.3%→0.1%→0.05%);收益含分红送转(pct_chg=后复权口径);"
+            "未计涨跌停/停牌与冲击成本(与原策略明细一致)。完整口径见 RULES.md「红利策略」")
+        dv_db_key = str(config.DV_DB_PATH)
+        if dv_err:
+            st.warning(dv_err)
+        if not (INPUT_DIR / config.DV_INPUT_FILE).exists():
+            st.info(f"把 {config.DV_INPUT_FILE} 放到 input/ 目录后刷新页面")
+        else:
+            # 数据状态 + 更新按钮(独立库,不影响主行情)
+            _dv_stats = fetcher.get_db_stats(dv_db_key)
+            _c1, _c2 = st.columns([1, 2])
+            with _c1:
+                if st.button("初始化/更新红利策略行情", width="stretch",
+                             help="拉取名单股 20 年日线到独立缓存 cache/dividend.db"
+                                  "(首次约 5 分钟,此后增量秒级;失败个股记跳过,下次点自动补)"):
+                    with st.status("更新红利策略行情中...", expanded=True) as _status:
+                        try:
+                            period_dates, members, _ = _dv_periods(_dv_files_stamp())
+                            codes = dv.all_codes(members)
+                            fetcher.ensure_trade_calendar(
+                                period_dates[0], datetime.now().strftime("%Y-%m-%d"),
+                                db_path=config.DV_DB_PATH)
+                            _bar = st.progress(0.0)
+                            _txt = st.empty()
+
+                            def _cb(i, n, name):
+                                _bar.progress((i + 1) / n)
+                                _txt.text(f"拉取 {name} ({i + 1}/{n})")
+
+                            _st = fetcher.update_dv_bars(codes, progress_cb=_cb,
+                                                         db_path=config.DV_DB_PATH)
+                            _bar.progress(1.0)
+                            _txt.text("完成")
+                            st.write(f"更新 {_st['updated']} 只,新增 {_st['new_rows']} 行,"
+                                     f"耗时 {_st['elapsed']} 秒")
+                            if _st["skipped"]:
+                                st.warning(f"本次跳过 {len(_st['skipped'])} 只,下次点更新自动补拉:"
+                                           f"{[s['name'] for s in _st['skipped']][:15]}")
+                            _status.update(label="更新完成", state="complete")
+                            st.rerun()   # 本轮 dv_res 已按旧数据算好,重跑取新版本
+                        except Exception as e:
+                            _status.update(label="更新失败", state="error")
+                            st.error(f"tushare 连接失败:{str(e)[:200]}")
+            with _c2:
+                st.markdown(
+                    f"红利策略缓存(独立于主行情):{_dv_stats['codes']} 只 | "
+                    f"{_dv_stats['bars']} 行日线 | 最新 {_dv_stats['latest'] or '—'} | "
+                    f"上次更新 {_dv_stats['last_update']}")
+            if dv_res is None:
+                st.info("行情库为空:点上方「初始化」按钮拉取名单股历史日线后自动回测")
+            else:
+                _pf, _tr, _per, _mem, _pds = dv_res
+
+                # 回测起止日期(会计期口径,持久化到 ui_prefs):改选后整页重跑,
+                # 回测区间/指标/图表/期次下拉/导出全部联动。
+                # 会计期 = 调仓日的下一个月:2024-12-31 调仓建仓,其收益归属 2025-01 期。
+                # min/max 与初始化 clamp 都用**全量期次**(_pds_raw)的会计期范围——
+                # 不能用截断后的生效期次(_pds),否则所选日期会被"吸附"到生效调仓日。
+                # 结束日 < 起始日时自动拉平(两个控件的 on_change 都做校验)。
+                _dv_lo, _dv_hi = _dv_pref_range(_pds_raw)
+                if "dv_start" not in st.session_state:
+                    _sv = _load_ui_prefs().get("dv_start")
+                    st.session_state.dv_start = _clamp_pref_date(_sv, _dv_lo, _dv_hi) \
+                        or _dv_lo
+
+                if "dv_end" not in st.session_state:
+                    _ev = _load_ui_prefs().get("dv_end")
+                    st.session_state.dv_end = _clamp_pref_date(_ev, _dv_lo, _dv_hi) \
+                        or _dv_hi       # 默认末期会计期月末 = 不截断
+
+                def _save_dv_start():
+                    _save_ui_pref("dv_start", st.session_state.dv_start.isoformat())
+                    if st.session_state.dv_end < st.session_state.dv_start:
+                        st.session_state.dv_end = st.session_state.dv_start
+                        _save_ui_pref("dv_end", st.session_state.dv_end.isoformat())
+
+                def _save_dv_end():
+                    if st.session_state.dv_end < st.session_state.dv_start:
+                        st.session_state.dv_end = st.session_state.dv_start
+                    _save_ui_pref("dv_end", st.session_state.dv_end.isoformat())
+
+                _dc1, _dc2 = st.columns([1, 2])
+                with _dc1:
+                    st.date_input("回测起始(会计期)", key="dv_start",
+                                  on_change=_save_dv_start,
+                                  min_value=_dv_lo, max_value=_dv_hi,
+                                  format="YYYY-MM-DD",
+                                  help="**会计期口径**:所选月份为首个收益月(选月中任意一天同效)——"
+                                       "首个生效调仓日 = 所选月上一个月的月末交易日,当日收盘建仓,"
+                                       "所选月收益完整计入。例:选 2025-01 → 2024-12-31 建仓,"
+                                       "吃到 2025 年 1 月全部收益,年收益表不会冒出 2024 行;"
+                                       "净值从建仓前 1.0 重新开始。持久化到 ui_prefs")
+                    st.date_input("回测结束(会计期)", key="dv_end",
+                                  on_change=_save_dv_end,
+                                  min_value=_dv_lo, max_value=_dv_hi,
+                                  format="YYYY-MM-DD",
+                                  help="**会计期口径**:所选月份为最后一个收益月——"
+                                       "最后生效期持有到该月月末(下一调仓日)收盘截断,"
+                                       "当天计当日收益但不再调仓建仓;"
+                                       "默认 = 末期(不截断,跑到行情最新日)。"
+                                       "结束早于起始时自动拉平")
+
+                    if "dv_top_n" not in st.session_state:
+                        st.session_state.dv_top_n = int(
+                            _load_ui_prefs().get("dv_top_n", config.DV_TOP_N) or 0)
+
+                    def _save_dv_top_n():
+                        _save_ui_pref("dv_top_n", int(st.session_state.dv_top_n))
+
+                    _tn_opts = [0, 5, 8, 10, 12]
+                    st.selectbox(
+                        "每期取前 N 名(按股息率降序)",
+                        _tn_opts, format_func=lambda v: "全部名单股(原策略口径)" if v == 0
+                        else f"前 {v} 名",
+                        key="dv_top_n", on_change=_save_dv_top_n,
+                        help="每期只买股息率排名最靠前的 N 只,等权(每只 1/N);"
+                             "名单不足 N 只时全部等权;股息率并列按名单行序;缺失(如末期 '-') 排最后;"
+                             "0 = 买全部名单股(原策略口径)。"
+                             "2010-01 起实测:前 10 名年化 20.56% vs 全部名单股 18.52%"
+                             "(月胜率/回撤相当);持仓更集中,单股暴雷伤害更大。"
+                             "选择持久化到 ui_prefs,刷新页面保留")
+                with _dc2:
+                    _end_capped = (st.session_state.dv_end < _dv_hi)
+                    st.caption(
+                        f"实际回测:建仓日 **{_pf['date'].iloc[0]}** 收盘"
+                        f"(首个生效调仓日,首期收益 = 次月会计期)"
+                        f" ~ **{_pf['date'].iloc[-1]}**"
+                        + ("(结束会计期末 = 下一调仓日收盘)" if _end_capped
+                           else "(行情库最新交易日,结束未截断)")
+                        + (f" | 每期取前 **{int(st.session_state.dv_top_n)}** 名"
+                           if st.session_state.get("dv_top_n") else ""))
+
+                _m = dv.metrics(_pf, _per)
+                _cols = st.columns(6)
+                _cols[0].metric("年化收益(费后)", f"{_m['年化收益']:.2%}")
+                _cols[1].metric("累计净值", f"{_m['累计净值']:.2f}")
+                _cols[2].metric("最大回撤", f"{_m['最大回撤']:.2%}")
+                _cols[3].metric("月胜率",
+                                f"{_m['月胜率']:.1%}" if _m["月胜率"] is not None else "—",
+                                help=f"{_m['期数']} 期;期收益 = 期初建仓/调仓日收盘(费后)"
+                                     f"→ 期末调仓日收盘复利,首期含建仓费;"
+                                     f"会计期 = 调仓日次月")
+                _cols[4].metric("均持仓", f"{_m['均持仓']:.1f} 只")
+                _cols[5].metric("区间", _m["区间"].replace(" ~ ", "~"),
+                                help="回测终点 = 结束会计期末(未选结束时为行情库最新交易日)")
+                _show = _pf.copy()
+                _show["_dt"] = pd.to_datetime(_show["date"])
+
+                # 基准对比(dv 库拉取基准,不足整区间的段为持平线:早于上市日无数据)
+                _bench_sel = st.multiselect(
+                    "对比基准", list(config.DV_BENCHMARKS.values()),
+                    default=["沪深300"], help="指数/ETF 行情拉入红利策略独立缓存;"
+                    "中证红利 ETF 2019 年上市,之前的区间为持平线")
+                _bench = {}
+                try:
+                    _codes_all = tuple(config.DV_BENCHMARKS)
+                    _dv_bv = fetcher.get_bench_version(dv_db_key)
+                    _ensure_benchmarks(dv_db_key, _dv_bv, _pds[0], _codes_all)
+                    _bdf = _load_benchmarks(dv_db_key, _dv_bv, _codes_all)
+                    _b_all = benchmark_navs(_bdf, _show["date"].tolist(),
+                                           config.DV_BENCHMARKS, {})
+                    _bench = {k: v for k, v in _b_all.items() if k in _bench_sel}
+                except Exception as e:
+                    st.warning(f"基准数据加载失败(不影响回测):{str(e)[:150]}")
+                _log_key = "dv_log_y"
+                if _log_key not in st.session_state:
+                    st.session_state[_log_key] = True
+                st.toggle("对数坐标(20 年长区间建议开)", key=_log_key)
+                st.plotly_chart(fig_dv_nav(_show, _bench,
+                                           st.session_state[_log_key]),
+                                width="stretch")
+                st.plotly_chart(fig_drawdown(_show, _show["_dt"].iloc[-1]),
+                                width="stretch")
+
+                # ---------- 收益统计(日/周按交易日历,月/年按会计期) ----------
+                st.markdown("#### 收益统计")
+                st.caption("日/周按交易日历聚合;月/年按**会计期**(= 调仓日次月)的期收益复利,"
+                           "首期含建仓费——起始选 2025-01 时 2025 年收益完整、不冒出 2024 行;"
+                           "日/周/年表附所选对比基准同期收益与超额(超额 = 红利策略 − 基准,"
+                           "基准自建仓日收盘起算);月视图为 年×月 色块矩阵(红涨绿跌),空白 = 区间外")
+
+                def _dv_period_frame(fmt: str, label: str) -> pd.DataFrame:
+                    """按 fmt 分组的周期费后收益 + 所选基准同期收益与超额。"""
+                    _d = _pf.assign(_net=lambda d: d["account_return"] - d["fee"],
+                                    _p=lambda d: pd.to_datetime(d["date"]).dt.strftime(fmt))
+                    agg = {"收益率": ("_net", lambda s: (1 + s).prod() - 1),
+                           "起始日期": ("date", "min"), "结束日期": ("date", "max")}
+                    for _nm in _bench:
+                        _d = _d.assign(**{f"_b_{_nm}": _nav_series_to_daily(_bench[_nm])})
+                        agg[_nm] = (f"_b_{_nm}", lambda s: (1 + s).prod() - 1)
+                    out = _d.groupby("_p", sort=True).agg(**agg)
+                    out = out.reset_index().rename(columns={"_p": label})
+                    for _nm in list(_bench):
+                        out[f"{_nm}超额"] = out["收益率"] - out[_nm]
+                    return out
+
+                _dvsub_day, _dvsub_week, _dvsub_month, _dvsub_year = st.tabs(
+                    ["日收益", "周收益", "月收益", "年收益"])
+                with _dvsub_day:
+                    _dv_rng = st.segmented_control(
+                        "显示范围", ["近 60 交易日", "近 250 交易日", "全部"],
+                        default="近 60 交易日")
+                    _dv_day = _pf.rename(columns={"date": "日期", "nav": "净值"})
+                    _dv_day["收益率"] = _dv_day["account_return"] - _dv_day["fee"]
+                    for _nm in _bench:
+                        _dv_day[_nm] = _nav_series_to_daily(_bench[_nm])
+                        _dv_day[f"{_nm}超额"] = _dv_day["收益率"] - _dv_day[_nm]
+                    _dv_cols = ["日期", "净值", "收益率"]
+                    _dv_cols += [c for _nm in _bench for c in (_nm, f"{_nm}超额")]
+                    _dv_pct = _dv_cols[2:]
+                    if _dv_rng == "近 60 交易日":
+                        _dv_day = _dv_day.tail(60)
+                    elif _dv_rng == "近 250 交易日":
+                        _dv_day = _dv_day.tail(250)
+                    st.dataframe(_dv_day[_dv_cols].style
+                                 .format({"净值": "{:.4f}",
+                                          **{c: "{:.2%}" for c in _dv_pct}}, na_rep="")
+                                 .map(_pct_cell, subset=_dv_pct),
+                                 hide_index=True, width="stretch")
+                with _dvsub_week:
+                    _dv_pw = _dv_period_frame("%G-W%V", "周")
+                    _dv_cols = ["周", "起始日期", "结束日期", "收益率"]
+                    _dv_cols += [c for _nm in _bench for c in (_nm, f"{_nm}超额")]
+                    _dv_pct = _dv_cols[3:]
+                    st.dataframe(_dv_pw[_dv_cols].style
+                                 .format({c: "{:.2%}" for c in _dv_pct}, na_rep="")
+                                 .map(_pct_cell, subset=_dv_pct),
+                                 hide_index=True, width="stretch")
+                with _dvsub_month:
+                    # 会计期 年×月 色块矩阵:行=会计期年,列=1月..12月+全年,
+                    # 值 = 该会计期期收益(建仓日收盘费后 → 期末调仓日收盘复利,首期含建仓费)
+                    if not _per.empty:
+                        _pk = pd.PeriodIndex(pd.to_datetime(_per["调仓日"]), freq="M") + 1
+                        _dv_mx = _per.assign(_y=_pk.year, _m=_pk.month)
+                        _dv_piv = _dv_mx.pivot_table(
+                            index="_y", columns="_m", values="期收益",
+                            aggfunc=lambda s: (1 + s).prod() - 1)
+                        _dv_piv = _dv_piv.rename(columns=lambda c: f"{int(c)}月")
+                        _dv_piv["全年"] = _dv_mx.groupby("_y")["期收益"].apply(
+                            lambda s: (1 + s).prod() - 1)
+                        _dv_piv = _dv_piv.rename_axis("年份").reset_index()
+                        _dv_pct = [c for c in _dv_piv.columns if c != "年份"]
+                        st.dataframe(_dv_piv.style
+                                     .format({c: "{:.2%}" for c in _dv_pct}, na_rep="")
+                                     .map(_pct_cell, subset=_dv_pct),
+                                     hide_index=True, width="stretch")
+                with _dvsub_year:
+                    # 会计期口径:红利列 = 年内各会计期期收益复利;起始/结束日期列 =
+                    # 该年首期建仓日 / 末会计期期末。基准列 = 自建仓日收盘起的
+                    # 日历年复利(daily 切掉首日——建仓日收盘建仓,当日涨幅归上一期)
+                    if not _per.empty:
+                        _pk = pd.PeriodIndex(pd.to_datetime(_per["调仓日"]), freq="M") + 1
+                        _end_of = [_pds[i + 1] if i + 1 < len(_pds)
+                                   else _pf["date"].iloc[-1] for i in range(len(_pds))]
+                        _yr = pd.DataFrame({"_y": _pk.year, "期收益": _per["期收益"].values,
+                                            "起始日期": _per["调仓日"].values,
+                                            "结束日期": _end_of})
+                        _dv_py = _yr.groupby("_y").agg(
+                            收益率=("期收益", lambda s: (1 + s).prod() - 1),
+                            起始日期=("起始日期", "min"),
+                            结束日期=("结束日期", "max"),
+                        ).reset_index().rename(columns={"_y": "年份"})
+                        _dv_py["年份"] = _dv_py["年份"].astype(int)
+                        for _nm in _bench:
+                            _bd = _nav_series_to_daily(_bench[_nm]) or []
+                            if _bd:
+                                _bs = pd.Series(_bd[1:],
+                                                index=pd.to_datetime(
+                                                    _pf["date"].tolist()[1:]))
+                                _by = _bs.groupby(_bs.index.year).apply(
+                                    lambda s: (1 + s).prod() - 1)
+                                _dv_py[_nm] = _dv_py["年份"].map(_by)
+                            else:
+                                _dv_py[_nm] = float("nan")
+                            _dv_py[f"{_nm}超额"] = _dv_py["收益率"] - _dv_py[_nm]
+                        _dv_fig = go.Figure(go.Bar(
+                            x=_dv_py["年份"].astype(str), y=_dv_py["收益率"],
+                            marker_color=[RED if v > 0 else GREEN
+                                          for v in _dv_py["收益率"]],
+                            hovertemplate="%{x}<br>%{y:.2%}<extra></extra>"))
+                        _dv_fig.update_layout(**_base_layout(
+                            "红利策略年度收益(会计期口径,红涨绿跌)", 280, pct_y=True))
+                        # x 强制分类轴:年份字符串在单根柱时会被 plotly 当数值轴
+                        # 渲染出 2,024.6 这类插值刻度
+                        _dv_fig.update_layout(xaxis=dict(type="category",
+                                                         tickformat=None))
+                        st.plotly_chart(_dv_fig, width="stretch")
+                        _dv_cols = ["年份", "起始日期", "结束日期", "收益率"]
+                        _dv_cols += [c for _nm in _bench for c in (_nm, f"{_nm}超额")]
+                        _dv_pct = _dv_cols[3:]
+                        st.dataframe(_dv_py[_dv_cols].style
+                                     .format({c: "{:.2%}" for c in _dv_pct}, na_rep="")
+                                     .map(_pct_cell, subset=_dv_pct),
+                                     hide_index=True, width="stretch")
+
+                # 每期调仓明细:期次选择 + 持仓/成交 + 全期收益表
+                if _per.empty:
+                    st.info("区间内无调仓日(行情数据晚于首期名单?)")
+                else:
+                    st.markdown("#### 每期调仓明细")
+                    _acc_lbl = dict(zip(_per["调仓日"], _per["会计期"]))
+                    _sel_pd = st.selectbox(
+                        "期次(建仓日 → 收益期)", list(reversed(_pds)),
+                        format_func=lambda d: f"{d} → 收益期 {_acc_lbl.get(d, '—')}",
+                        help="月末收盘调仓建仓,该期收益归属**次月会计期**;"
+                             "留存=与上期重合,新进=本期新上榜")
+                    _i = _pds.index(_sel_pd)
+                    _prev_set = {c for c, _ in _mem.get(_pds[_i - 1], [])} if _i > 0 else set()
+                    _lst = _mem.get(_sel_pd, [])
+                    _hold_rows = [{"股票代码": c.split(".")[0], "股票名称": nm,
+                                   "类型": "留存" if c in _prev_set else "新进",
+                                   "等权目标": round(1.0 / len(_lst), 6) if _lst else None}
+                                  for c, nm in _lst]
+                    _prow = _per[_per["调仓日"] == _sel_pd]
+                    _tshow = _tr[_tr["date"] == _sel_pd].rename(columns={
+                        "code": "股票代码", "name": "股票名称", "action": "操作",
+                        "amount": "成交金额(占组合)", "fee": "费用(占组合)"})
+                    if not _tshow.empty:
+                        _tshow["股票代码"] = _tshow["股票代码"].str.split(".").str[0]
+                    _mc1, _mc2, _mc3, _mc4, _mc5, _mc6 = st.columns(6)
+                    if not _prow.empty:
+                        _r = _prow.iloc[0]
+                        _mc1.metric("持仓数", f"{int(_r['持仓数'])} 只")
+                        _mc2.metric("留存/新进/退出",
+                                    f"{int(_r['留存'])}/{int(_r['新进'])}/{int(_r['退出'])}")
+                        _mc3.metric("换手率", f"{_r['换手率']:.1%}",
+                                    help="(卖出额+买入额)÷(2×调仓前权益),含等权再平衡的加减仓")
+                        _mc4.metric("买入额", f"{_r['买入额']:.1%}")
+                        _mc5.metric("卖出额", f"{_r['卖出额']:.1%}")
+                        _mc6.metric("期收益", f"{_r['期收益']:+.2%}" if pd.notna(_r['期收益']) else "—")
+                    _tc1, _tc2 = st.columns(2)
+                    with _tc1:
+                        st.markdown(f"**当期名单({len(_lst)} 只)**")
+                        if _hold_rows:
+                            st.dataframe(pd.DataFrame(_hold_rows), hide_index=True,
+                                         width="stretch", column_config={
+                                             "等权目标": st.column_config.NumberColumn(
+                                                 format="percent")})
+                        else:
+                            st.caption("本期空名单(全部平仓持币)")
+                    with _tc2:
+                        st.markdown("**当期成交(收盘价)**")
+                        if not _tshow.empty:
+                            st.dataframe(_tshow.style.format(
+                                {"成交金额(占组合)": "{:.2%}", "费用(占组合)": "{:.4%}"}),
+                                hide_index=True, width="stretch")
+                        else:
+                            st.caption("本期无成交(留存股恰好等权,无需再平衡)")
+                    with st.expander(f"全部期次收益({_per.shape[0]} 期)"):
+                        _pp = _per.sort_values("调仓日", ascending=False)
+                        st.dataframe(_pp.style.format({
+                            "换手率": "{:.1%}", "买入额": "{:.1%}", "卖出额": "{:.1%}",
+                            "费用": "{:.4%}", "期收益": "{:.2%}"}).map(
+                            _pct_cell, subset=["期收益"]),
+                            hide_index=True, width="stretch")
+
+                # ---------- 前瞻估计(蒙特卡洛,纯参数化,与回测独立) ----------
+                # σ月 取当前回测区间期收益的实际波动(随起始日/N 联动);μ 由用户假设
+                # on_change="rerun" + .open 守卫:折叠时不计算不渲染
+                with st.expander("未来 N 年收益估计(蒙特卡洛)",
+                                 key="dv_mc", on_change="rerun") as _mc:
+                    if not _mc.open:
+                        st.caption("展开后计算 2 万条模拟路径(约 1 秒);方法与口径见展开后说明")
+                    else:
+                        st.caption(
+                            "方法:月对数收益 ~ N(ln(1+μ)/12, σ月),2 万条路径。**μ 是你输入的前瞻真实年化均值**"
+                            "(不是历史回测值)——建议用 股息(税后)+盈利增长+估值变动+轮动α 分解来定,"
+                            "而非直接套用历史年化(历史含 2022-24 红利重估的一次性贡献)。"
+                            "σ月 自动取当前回测区间(起始日/每期前 N 名联动后)的期收益波动;"
+                            "月度正态近似(真实月收益有肥尾,尾部概率略偏保守);"
+                            "**输出是参数化情景推演,不是预测**")
+
+                        if "dv_mu" not in st.session_state:
+                            try:
+                                st.session_state.dv_mu = float(
+                                    _load_ui_prefs().get("dv_mu", 0.12))
+                            except (TypeError, ValueError):
+                                st.session_state.dv_mu = 0.12
+
+                        def _save_dv_mu():
+                            _save_ui_pref("dv_mu", float(st.session_state.dv_mu))
+
+                        _yr_opts = [3, 5, 10]
+                        if "dv_yrs" not in st.session_state:
+                            _v = _load_ui_prefs().get("dv_yrs", 5)
+                            st.session_state.dv_yrs = _v if _v in _yr_opts else 5
+
+                        def _save_dv_yrs():
+                            _save_ui_pref("dv_yrs", int(st.session_state.dv_yrs))
+
+                        _sd_opts = ["当前回测区间", "2010后全区间"]
+                        if "dv_sd" not in st.session_state:
+                            _v = _load_ui_prefs().get("dv_sd", _sd_opts[0])
+                            st.session_state.dv_sd = _v if _v in _sd_opts else _sd_opts[0]
+
+                        def _save_dv_sd():
+                            _save_ui_pref("dv_sd", st.session_state.dv_sd)
+
+                        if "dv_cap" not in st.session_state:
+                            try:
+                                st.session_state.dv_cap = float(
+                                    _load_ui_prefs().get("dv_cap", 100.0))
+                            except (TypeError, ValueError):
+                                st.session_state.dv_cap = 100.0
+
+                        def _save_dv_cap():
+                            _save_ui_pref("dv_cap", float(st.session_state.dv_cap))
+
+                        _fc1, _fc2, _fc3 = st.columns([2, 1, 1])
+                        with _fc1:
+                            _mu = st.slider(
+                                "前瞻真实年化均值 μ", min_value=0.0, max_value=0.30,
+                                step=0.005, key="dv_mu", on_change=_save_dv_mu,
+                                help="中心估计建议 10%~13%:税后股息 ~6.5% + 盈利增长 2~4% "
+                                     "+ 估值变动 -1%~1% + 轮动 α 1~2%;18.5% 为 2010 后历史均值,"
+                                     "含已兑现的重估红利,不建议直接采用。数值为小数(0.12=12%)")
+                        with _fc2:
+                            _yrs = st.selectbox("年数", _yr_opts, key="dv_yrs",
+                                                on_change=_save_dv_yrs)
+                        with _fc3:
+                            _sd_opt = st.selectbox(
+                                "波动率 σ月", _sd_opts, key="dv_sd",
+                                on_change=_save_dv_sd,
+                                help="当前回测区间=随上方起始日/N 联动的期收益波动;"
+                                     "2010后全区间=5.74%(固定)")
+                        _fc4, _fc5 = st.columns(2)
+                        with _fc4:
+                            _cap = st.number_input(
+                                "本金(万元,0=只看倍数)", min_value=0.0,
+                                max_value=100000.0, step=10.0, format="%.0f",
+                                key="dv_cap", on_change=_save_dv_cap,
+                                help="填金额后指标卡/悬停显示对应金额(倍数不变);"
+                                     "0 = 只看倍数")
+                        with _fc5:
+                            if "dv_mc_log" not in st.session_state:
+                                st.session_state.dv_mc_log = bool(
+                                    _load_ui_prefs().get("dv_mc_log", True))
+
+                            def _save_dv_mc_log():
+                                _save_ui_pref("dv_mc_log",
+                                              bool(st.session_state.dv_mc_log))
+
+                            st.toggle("对数坐标(倍数跨数量级时建议开)",
+                                      key="dv_mc_log", on_change=_save_dv_mc_log)
+
+                        _rets_all = _per["期收益"].dropna()
+                        _sd_month = (float(_rets_all.std()) if len(_rets_all) > 12
+                                     and _sd_opt == "当前回测区间" else 0.057)
+                        _months = int(_yrs) * 12
+                        _est = dv.forward_estimate(float(_mu), _sd_month, _months)
+                        _med, _p10, _p90 = (_est["累计倍数_中位"],
+                                            _est["累计倍数_P10"],
+                                            _est["累计倍数_P90"])
+                        _capn = float(_cap or 0.0)
+                        _e1, _e2, _e3, _e4, _e5 = st.columns(5)
+                        _e1.metric(
+                            f"{_yrs}年后资金(中位)",
+                            f"{_med * _capn:,.0f} 万元" if _capn > 0 else f"{_med:.2f} 倍",
+                            help=(f"中位 {_med:.2f} 倍;P10 {_p10:.2f} 倍 / P90 {_p90:.2f} 倍"
+                                  + ((f"(P10 {_p10 * _capn:,.0f} 万 / "
+                                      f"P90 {_p90 * _capn:,.0f} 万)") if _capn > 0 else "")))
+                        _e2.metric("年化 P10~P90",
+                                   f"{_est['年化_P10']:.0%} ~ {_est['年化_P90']:.0%}",
+                                   help=f"中位年化 {(_est['年化_中位']):.1%}")
+                        _e3.metric("期末翻倍概率(≥2倍)", f"{_est['翻倍概率']:.0%}",
+                                   help=f"期末资金≥期初 2 倍的路径占比;"
+                                        f"年化≥15% 概率 {_est['年化≥15%概率']:.0%}"
+                                        f"(年化 15% 在 {_yrs} 年 = {1.15 ** int(_yrs):.1f} 倍)")
+                        _e4.metric("年化≥10% 概率", f"{_est['年化≥10%概率']:.0%}")
+                        _e5.metric("亏损概率", f"{_est['亏损概率']:.0%}",
+                                   help="期末资金 < 期初 1.0 倍的比例")
+
+                        # 资金路径扇形图:逐月 P10~P90 / P25~P75 分位带 + 中位线
+                        st.markdown("**资金路径分布**")
+                        _band = _est["逐月分位"]
+                        _yrs_x = [i / 12.0 for i in range(_months + 1)]
+                        _band90 = [1.0] + _band["P90"]
+                        _band10 = [1.0] + _band["P10"]
+                        _band75 = [1.0] + _band["P75"]
+                        _band25 = [1.0] + _band["P25"]
+                        _band50 = [1.0] + _band["P50"]
+                        _mcf = go.Figure()
+                        _mcf.add_trace(go.Scatter(  # P90 基线(与 P10 围成外带)
+                            x=_yrs_x, y=_band90, mode="lines", line=dict(width=0),
+                            hoverinfo="skip", showlegend=False, legendgroup="b90"))
+                        _mcf.add_trace(go.Scatter(
+                            x=_yrs_x, y=_band10, mode="lines", fill="tonexty",
+                            fillcolor="rgba(31,78,121,0.10)", line=dict(width=0),
+                            hoverinfo="skip", name="P10~P90", legendgroup="b90"))
+                        _mcf.add_trace(go.Scatter(  # P75 基线(与 P25 围成内带)
+                            x=_yrs_x, y=_band75, mode="lines", line=dict(width=0),
+                            hoverinfo="skip", showlegend=False, legendgroup="b75"))
+                        _mcf.add_trace(go.Scatter(
+                            x=_yrs_x, y=_band25, mode="lines", fill="tonexty",
+                            fillcolor="rgba(31,78,121,0.25)", line=dict(width=0),
+                            hoverinfo="skip", name="P25~P75", legendgroup="b75"))
+                        _med_ht = "第 %{x:.1f} 年<br>中位 %{y:.2f} 倍"
+                        if _capn > 0:
+                            _med_ht += "(%{customdata:,.0f} 万元)"
+                        _med_ht += "<extra></extra>"
+                        _mcf.add_trace(go.Scatter(
+                            x=_yrs_x, y=_band50, mode="lines", name="中位",
+                            line=dict(color=NEUTRAL, width=2.5), legendgroup="med",
+                            customdata=[v * _capn for v in _band50] if _capn > 0 else None,
+                            hovertemplate=_med_ht))
+                        _mcf.update_layout(**_base_layout(
+                            "未来资金倍数路径(逐月分位带 + 中位线)",
+                            300, pct_y=False))
+                        _mcf.update_layout(
+                            xaxis=dict(title="年", dtick=1, tickformat=None),
+                            yaxis=dict(type="log") if st.session_state.dv_mc_log else {},
+                            margin=dict(b=48),
+                            showlegend=True,
+                            legend=dict(orientation="h", yanchor="bottom", y=1.02,
+                                        xanchor="right", x=1, font=dict(size=11)))
+                        _mcf.add_hline(y=1, line=dict(color="#999999", width=1, dash="dot"))
+                        st.plotly_chart(_mcf, width="stretch")
+
+                        # 期末倍数分布:对数分箱密度 + 分位/亏损线
+                        # 注:log 轴上 add_vline 的 annotation 位置会被当 log 坐标解释
+                        # (标注漂到 10^x 处并撑爆坐标范围),故分位线信息走图例
+                        st.markdown("**期末倍数分布**")
+                        _hist = _est["直方图"]
+                        _mch = go.Figure(go.Scatter(
+                            x=_hist["中心"], y=_hist["占比"], mode="lines",
+                            name="路径占比",
+                            line=dict(color=NEUTRAL, width=1.8), fill="tozeroy",
+                            fillcolor="rgba(31,78,121,0.25)",
+                            hovertemplate="%{x:.2f} 倍<br>占比 %{y:.2%}<extra></extra>"))
+                        for _v, _lab, _col, _dash in (
+                                (1.0, "1.0× 亏损线", "#999999", "dot"),
+                                (_p10, f"P10 {_p10:.2f}×", NEUTRAL, "dash"),
+                                (_med, f"中位 {_med:.2f}×", NEUTRAL, "dash"),
+                                (_p90, f"P90 {_p90:.2f}×", NEUTRAL, "dash")):
+                            _mch.add_vline(x=_v,
+                                           line=dict(color=_col, width=1, dash=_dash))
+                            _mch.add_trace(go.Scatter(  # 空数据:仅作图例条目
+                                x=[_v, _v], y=[None, None], mode="lines",
+                                name=_lab, legendgroup="ref",
+                                line=dict(color=_col, width=1, dash=_dash),
+                                hoverinfo="skip", showlegend=True))
+                        _mch.update_layout(**_base_layout(
+                            "期末资金倍数分布(对数横轴)", 280, pct_y=False))
+                        _mch.update_layout(
+                            xaxis=dict(type="log", tickformat=None, title="期末倍数"),
+                            yaxis=dict(tickformat=".0%", title="路径占比(每箱)"),
+                            margin=dict(b=48, l=70),
+                            showlegend=True,
+                            legend=dict(orientation="h", yanchor="bottom", y=1.02,
+                                        xanchor="right", x=1, font=dict(size=11)))
+                        st.plotly_chart(_mch, width="stretch")
+
+                        # 逐年年末倍数表
+                        st.markdown("**逐年年末倍数**")
+                        _ydf = pd.DataFrame(_est["逐年"])
+                        st.dataframe(_ydf.style.format(
+                            {"P10": "{:.2f}", "中位": "{:.2f}", "P90": "{:.2f}",
+                             "回本概率": "{:.0%}", "翻倍概率": "{:.0%}"}),
+                            hide_index=True, width="stretch")
+                        st.caption("回本概率 = 该年末资金 ≥ 1 倍的路径占比;"
+                                   "翻倍概率 = ≥ 2 倍;倍数×本金 即对应金额")
+
+                        st.caption(f"当前参数:μ={_mu:.1%}  σ月={_sd_month:.2%}  "
+                                   f"{_yrs}年={_months}个月"
+                                   + (f"  本金={_capn:,.0f}万" if _capn > 0 else "")
+                                   + f"  模拟 {(_est['模拟次数']):,} 条路径"
+                                     "(固定种子,可复现;改任一参数重算)")
+
+                # 导出
+                if st.button("导出红利策略回测 Excel", width="stretch"):
+                    _ensure_dirs()
+                    _ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+                    _path = OUTPUT_DIR / f"红利策略回测_{_ts}.xlsx"
+                    with pd.ExcelWriter(_path, engine="openpyxl") as _w:
+                        _pf.to_excel(_w, sheet_name="净值", index=False)
+                        _per.sort_values("调仓日", ascending=False).to_excel(
+                            _w, sheet_name="期次", index=False)
+                        _tr.to_excel(_w, sheet_name="成交", index=False)
+                    st.success(f"已导出:{_path}")
+                    st.download_button("下载", _path.read_bytes(),
+                                       file_name=_path.name)
 
     # ---------- Tab4 导出 ----------
     with tab_export:

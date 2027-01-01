@@ -11,7 +11,8 @@ from pathlib import Path
 import pandas as pd
 import tushare as ts
 
-from config import TS_TOKEN, DB_PATH, REQUEST_SLEEP, MAX_RETRY
+from config import (TS_TOKEN, DB_PATH, REQUEST_SLEEP, MAX_RETRY,
+                    DV_DB_PATH, DV_START)
 
 ts.set_token(TS_TOKEN)
 pro = ts.pro_api(timeout=30)
@@ -37,7 +38,8 @@ def _call_with_retry(func, *args, **kwargs):
 
 def get_ts_code(symbol: str) -> str:
     """代码后缀推断:5 位→.HK(先判断,港股 00700 这类 0 开头代码不会被误判);
-    5/1 开头→场内基金 ETF(5 开头 .SH,1 开头 .SZ);6→.SH, 0/3→.SZ。
+    5/1 开头→场内基金 ETF(5 开头 .SH,1 开头 .SZ);6→.SH, 0/3→.SZ;
+    4/8/9 开头→北交所 .BJ(920xxx/83xxxx/43xxxx/87xxxx 等)。
     旧脚本顺序有 bug(0 开头港股被误判为 .SZ,靠兜底接口才碰巧工作),这里已修正。
     Excel 数字单元格读出的 "510300.0" 之类会先去掉 ".0"。"""
     symbol = str(symbol).strip()
@@ -53,6 +55,8 @@ def get_ts_code(symbol: str) -> str:
         return f"{symbol}.SH"
     if symbol.startswith(("0", "3")):
         return f"{symbol}.SZ"
+    if symbol.startswith(("4", "8", "9")):
+        return f"{symbol}.BJ"
     return symbol
 
 
@@ -443,3 +447,73 @@ def get_db_stats(db_path=DB_PATH) -> dict:
     return {"bars": n_bars, "codes": n_codes, "latest": latest,
             "names": n_names, "name_map_update": name_update,
             "last_update": last_update, "version": get_data_version(db_path)}
+
+
+# ====================== 红利策略专用缓存(cache/dividend.db) ======================
+def update_dv_bars(codes: list[str], progress_cb=None, db_path=DV_DB_PATH) -> dict:
+    """红利策略行情增量更新:每只名单股按缺口拉日线,写策略专用库。
+
+    与 update_market_data 的差别:起始日统一用 DV_START(不依赖推荐日),
+    首次即可一次拉全 20 年(pro.daily 单次实测返回 5074 行无截断);
+    只拉 [row_max+1, today] 缺口,失败记 skipped 下次自动补。
+    注:只更新已入库过的股票会跳过 pull_start>pull_end 的情况;退市股
+    row_max 停在退市日,正常跳过。
+    """
+    init_db(db_path)
+    stats = {"updated": 0, "new_rows": 0, "skipped": [], "elapsed": 0.0}
+    t0 = time.time()
+    today = datetime.now().strftime("%Y-%m-%d")
+    codes = sorted(set(codes))
+    with _connect(db_path) as conn:
+        for i, ts_code in enumerate(codes):
+            if progress_cb:
+                progress_cb(i, len(codes), ts_code)
+            try:
+                row_min, row_max = conn.execute(
+                    "SELECT MIN(trade_date), MAX(trade_date) FROM daily_bars WHERE ts_code=?",
+                    (ts_code,)).fetchone()
+                if row_min is None:
+                    pull_start = DV_START
+                else:
+                    pull_start = str((datetime.strptime(row_max, "%Y-%m-%d") +
+                                      timedelta(days=1)).date())
+                pull_end = today
+                if pull_start > pull_end:
+                    continue  # 已是最新(退市股 row_max 停在退市日)
+                df = fetch_daily(ts_code, pull_start, pull_end)
+                if df.empty:
+                    if row_min is None:
+                        # 全新股票无任何数据才记跳过;已有数据的老股票仅是本次区间无新行
+                        stats["skipped"].append({"ts_code": ts_code, "name": ts_code,
+                                                 "reason": "无数据"})
+                    continue
+                df["ts_code"] = ts_code
+                df[["ts_code", "trade_date", "open", "high", "low", "close",
+                    "pre_close", "pct_chg", "vol"]].to_sql(
+                    "daily_bars", conn, if_exists="append", index=False)
+                stats["updated"] += 1
+                stats["new_rows"] += len(df)
+            except Exception as e:
+                stats["skipped"].append({"ts_code": ts_code, "name": ts_code,
+                                         "reason": str(e)[:200]})
+        _set_meta(conn, "data_version", str(int(_get_meta(conn, "data_version") or 0) + 1))
+        _set_meta(conn, "last_update", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    stats["elapsed"] = round(time.time() - t0, 1)
+    return stats
+
+
+def load_dv_px(db_path=DV_DB_PATH) -> pd.DataFrame:
+    """红利策略行情 → 宽表:行=交易日(升序),列=ts_code,值=pct_chg/100(float32)。
+
+    只取 pct_chg(引擎价值演进唯一输入;pct_chg 已含分红送转=后复权口径,
+    2026-12-31 实测除权日 daily.pct_chg == pro_bar(adj='hfq').pct_chg)。
+    float32 宽表 ~4900×519 ≈ 10MB,可直接进 st.cache_data。
+    """
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        df = pd.read_sql("SELECT ts_code, trade_date, pct_chg FROM daily_bars", conn)
+    if df.empty:
+        return pd.DataFrame()
+    df["ret"] = df["pct_chg"].astype("float32") / 100
+    px = df.pivot(index="trade_date", columns="ts_code", values="ret").sort_index()
+    return px.astype("float32")
